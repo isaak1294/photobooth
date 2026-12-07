@@ -172,6 +172,27 @@ const GMI_BASE_URL = 'https://console.gmicloud.ai';
 const GMI_POLL_INTERVAL_MS = 2000;
 const GMI_MAX_POLLS = 60; // ~2 min ceiling, then we fail visibly rather than hang
 
+// Which image models this deployment's GMI key may call. GMI's docs lag the
+// account (model ids are date-stamped and plan-gated), so this list — not the
+// docs — is what GMI_MODEL must come from. Internal: run it from the CLI, and
+// the key never leaves the deployment:
+//   npx convex run renders:listGmiModels            (add --prod for production)
+export const listGmiModels = internalAction({
+  args: {},
+  returns: v.array(v.string()),
+  handler: async () => {
+    const apiKey = process.env.GMI_API_KEY;
+    if (!apiKey) throw new Error('GMI_API_KEY is not set on this deployment');
+    const base = process.env.GMI_BASE_URL ?? GMI_BASE_URL;
+    const res = await fetch(`${base}/api/v1/ie/requestqueue/apikey/models`, {
+      headers: { Authorization: `Bearer ${apiKey}` },
+    });
+    if (!res.ok) throw new Error(`GMI models ${res.status}: ${(await res.text()).slice(0, 300)}`);
+    const body = (await res.json()) as { model_ids?: unknown };
+    return Array.isArray(body.model_ids) ? body.model_ids.filter((id): id is string => typeof id === 'string') : [];
+  },
+});
+
 async function runGmiEdit(
   ctx: ActionCtx,
   photoStorageId: Id<'_storage'>,

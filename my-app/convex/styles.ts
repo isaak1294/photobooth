@@ -33,19 +33,17 @@ export const listStyles = query({
   },
 });
 
-// Convenience seeder for the demo — run once from the dashboard or
-// `npx convex run styles:seedStyles`. Idempotent: clears existing styles first
-// so re-running while you tune prompts doesn't pile up duplicates. Prompts are
-// placeholders; tune them against your real faces + light during the bake-off.
+// Convenience seeder — run from the dashboard or `npx convex run styles:seedStyles`
+// (add --prod for production). Idempotent and safe to re-run while tuning
+// prompts: presets are matched BY NAME and updated in place, so their ids — and
+// every past render that points at them — survive. A preset dropped from this
+// list is deactivated, not deleted, for the same reason.
 export const seedStyles = mutation({
   args: {},
   returns: v.null(),
   handler: async (ctx) => {
-    // Only clear the presets — session-scoped custom themes belong to guests.
-    const existing = await ctx.db.query('styles').collect();
-    for (const s of existing) {
-      if (s.sessionId === undefined) await ctx.db.delete('styles', s._id);
-    }
+    // Presets only — session-scoped custom themes belong to guests.
+    const presets = (await ctx.db.query('styles').collect()).filter((s) => s.sessionId === undefined);
 
     // Each prompt describes only the LOOK; the shared IDENTITY_SUFFIX
     // (identity.ts) carries the people-preservation rules, so the presets and
@@ -59,28 +57,52 @@ export const seedStyles = mutation({
         order: 0,
       },
       {
+        // A LinkedIn-style headshot that has to work for a group too. Wardrobe
+        // swaps tend to fire only on a single subject once the identity suffix
+        // locks the composition (see Vintage), so this names EVERY person
+        // explicitly and asks for a team photo when there are several.
+        name: 'Formal',
+        prompt:
+          'Turn this into a formal professional headshot, the kind used for a LinkedIn profile picture, applied to every single person in the frame. ' +
+          'Dress each person in tailored business formal attire — a dark suit jacket over a crisp collared shirt or blouse, or a sharp blazer — neat and well-fitted. ' +
+          'Replace the background with a clean seamless studio backdrop in soft neutral grey with a subtle gradient. ' +
+          'Use soft, even studio lighting that lights every face equally, crisp focus on every face, natural skin tones, and a polished corporate color grade. ' +
+          'If there are several people, present them together as a professional team photo, each person formally dressed and evenly lit.' +
+          IDENTITY_SUFFIX,
+        order: 1,
+      },
+      {
         name: 'Ghibli',
         prompt:
           'Transform this photo into a hand-painted Studio Ghibli style anime illustration: soft watercolor shading, warm cinematic light, gentle painterly background.' +
           IDENTITY_SUFFIX,
-        order: 1,
+        order: 2,
       },
       {
         name: 'Vintage',
         prompt:
           'Transform this into a heavily stylized 1970s vintage photograph: strong warm amber-orange color cast, heavily faded low-contrast film look, coarse visible film grain, light leaks and a pronounced soft vignette, period wardrobe in earthy 70s tones. Nostalgic, unmistakably retro and exaggerated.' +
           IDENTITY_SUFFIX,
-        order: 2,
+        order: 3,
       },
       {
         name: 'Valentine',
         prompt:
           'Transform this into a romantic Valentine’s Day themed photo: soft warm pink-and-red color palette, dreamy glowing light, floating heart-shaped bokeh, delicate rose petals and subtle hearts in the background, tender romantic mood.' +
           IDENTITY_SUFFIX,
-        order: 3,
+        order: 4,
       },
     ];
-    for (const s of seeds) await ctx.db.insert('styles', { ...s, active: true });
+    for (const seed of seeds) {
+      const match = presets.find((s) => s.name === seed.name);
+      if (match) await ctx.db.patch('styles', match._id, { prompt: seed.prompt, order: seed.order, active: true });
+      else await ctx.db.insert('styles', { ...seed, active: true });
+    }
+    for (const preset of presets) {
+      if (!seeds.some((seed) => seed.name === preset.name)) {
+        await ctx.db.patch('styles', preset._id, { active: false });
+      }
+    }
     return null;
   },
 });
