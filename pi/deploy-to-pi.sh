@@ -3,8 +3,8 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/isaak1294/photobooth/main/pi/deploy-to-pi.sh | bash
 #
-# The repo is deliberately NOT cloned here. The Pi needs four programs and four
-# systemd units; the rest of the repository (the Next.js app, the Expo client,
+# The repo is deliberately NOT cloned here. The Pi needs four programs (plus frame
+# logos) and four systemd units; the rest of the repository (the Next.js app, the Expo client,
 # node_modules) is dead weight on an SD card. This is also the update path —
 # re-run it, then restart the two services.
 #
@@ -32,6 +32,9 @@ PROGRAMS=(
   "photobooth_print.py:photobooth_print.py"
   "pi/booth_print_agent.py:booth_print_agent.py"
   "pi/booth_retention.py:booth_retention.py"
+  # Strip-frame logos (THEMES footer_logo in photobooth_print.py), looked up
+  # beside it. A missing one prints the text title instead of failing.
+  "my-app/public/frames/inspire-logo.png:inspire-logo.png"
 )
 UNITS=(
   booth-capture.service

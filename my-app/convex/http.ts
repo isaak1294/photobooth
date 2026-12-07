@@ -6,7 +6,7 @@ import { printStatus } from './printStatus';
 
 const http = httpRouter();
 
-// POST /upload?token=<session token>&burstId=<id>&seq=<n>
+// POST /upload?token=<session token>&burstId=<id>&seq=<n>[&variant=preview]
 // The Pi (or a laptop webcam as the hardware fallback) posts a single frame as
 // the raw request body. We store the bytes in Convex file storage, then insert a
 // `photos` row via an internal mutation (actions have no ctx.db). Same endpoint
@@ -29,6 +29,13 @@ const upload = httpAction(async (ctx, request) => {
     return new Response('seq must be an integer', { status: 400 });
   }
 
+  // `preview`: the Pi's small copy, sent first so screens show the shot fast;
+  // the full frame follows with the same burstId/seq and replaces it.
+  const variant = params.get('variant') === 'preview' ? 'preview' : 'full';
+  if (variant === 'preview' && (burstId === undefined || seq === undefined)) {
+    return new Response('A preview needs burstId and seq', { status: 400 });
+  }
+
   const blob = await request.blob();
   if (blob.size === 0) {
     return new Response('Empty body', { status: 400 });
@@ -40,6 +47,7 @@ const upload = httpAction(async (ctx, request) => {
     storageId,
     burstId,
     seq,
+    variant,
   });
   if (photoId === null) {
     return new Response('Unknown session token', { status: 404 });

@@ -34,6 +34,42 @@ export const createSession = mutation({
   },
 });
 
+// PHONE -> called when /s/<token> opens. The first phone to open a session owns
+// it; `owner` tells every later visitor whether they are that phone. Kiosk
+// sessions get claimed by the phone the kiosk hands off to, which is harmless:
+// the kiosk shoots through its own server route, which passes no deviceId.
+export const claimSession = mutation({
+  args: { token: v.string(), deviceId: v.string() },
+  returns: v.union(v.null(), v.object({ owner: v.boolean() })),
+  handler: async (ctx, { token, deviceId }) => {
+    if (!/^[\w-]{8,64}$/.test(deviceId)) throw new ConvexError('Invalid device id');
+    const session = await ctx.db
+      .query('sessions')
+      .withIndex('by_token', (q) => q.eq('token', token))
+      .unique();
+    if (session === null) return null;
+    if (session.claimedBy === undefined) {
+      await ctx.db.patch('sessions', session._id, { claimedBy: deviceId, claimedAt: Date.now() });
+      return { owner: true };
+    }
+    return { owner: session.claimedBy === deviceId };
+  },
+});
+
+// BOOTH SCREEN -> whether the QR it is showing has been scanned yet. Flips to
+// true the moment a phone claims it, and the booth mints the next session.
+export const sessionClaimed = query({
+  args: { token: v.string() },
+  returns: v.boolean(),
+  handler: async (ctx, { token }) => {
+    const session = await ctx.db
+      .query('sessions')
+      .withIndex('by_token', (q) => q.eq('token', token))
+      .unique();
+    return session?.claimedAt !== undefined;
+  },
+});
+
 // The subscription both screens live on. Returns everything the phone/booth need
 // for one session: its photos and renders, each with a resolved file URL. Convex
 // re-runs this for every subscribed client whenever any of these rows change —
@@ -65,7 +101,13 @@ export const getSession = query({
         v.object({
           _id: v.id('photos'),
           _creationTime: v.number(),
+          // The best available image: the full frame, or the preview while the
+          // full one is still uploading.
           url: v.union(v.string(), v.null()),
+          // Small copy for thumbnails and the kiosk; null if none was sent.
+          previewUrl: v.union(v.string(), v.null()),
+          // The full frame has landed (downloads and AI styles want it).
+          ready: v.boolean(),
           burstId: v.union(v.string(), v.null()),
           seq: v.union(v.number(), v.null()),
         }),
@@ -143,6 +185,8 @@ export const getSession = query({
         _id: p._id,
         _creationTime: p._creationTime,
         url: await ctx.storage.getUrl(p.storageId),
+        previewUrl: p.previewStorageId ? await ctx.storage.getUrl(p.previewStorageId) : null,
+        ready: p.fullPending !== true,
         burstId: p.burstId ?? null,
         seq: p.seq ?? null,
       })),
@@ -191,6 +235,9 @@ export const addPhoto = internalMutation({
     storageId: v.id('_storage'),
     burstId: v.optional(v.string()),
     seq: v.optional(v.number()),
+    // 'preview' creates the row early with the small copy; 'full' (the default)
+    // fills in the real frame — into that same row when a preview went first.
+    variant: v.optional(v.union(v.literal('preview'), v.literal('full'))),
   },
   returns: v.union(v.id('photos'), v.null()),
   handler: async (ctx, args) => {
@@ -198,7 +245,50 @@ export const addPhoto = internalMutation({
       .query('sessions')
       .withIndex('by_token', (q) => q.eq('token', args.token))
       .unique();
-    if (session === null) return null;
+    if (session === null) {
+      await ctx.storage.delete(args.storageId);
+      return null;
+    }
+
+    // One row per (burst, seq): the preview and the full frame of a shot, and
+    // any retried upload of either, all land on it.
+    const existing =
+      args.burstId !== undefined && args.seq !== undefined
+        ? (
+            await ctx.db
+              .query('photos')
+              .withIndex('by_session', (q) => q.eq('sessionId', session._id))
+              .collect()
+          ).find((p) => p.burstId === args.burstId && p.seq === args.seq)
+        : undefined;
+
+    if (args.variant === 'preview') {
+      if (existing === undefined) {
+        return await ctx.db.insert('photos', {
+          sessionId: session._id,
+          storageId: args.storageId,
+          previewStorageId: args.storageId,
+          fullPending: true,
+          burstId: args.burstId,
+          seq: args.seq,
+        });
+      }
+      // A retried preview, or one that lost the race to the full frame.
+      if (existing.previewStorageId === undefined && existing.fullPending !== true) {
+        await ctx.db.patch('photos', existing._id, { previewStorageId: args.storageId });
+      } else {
+        await ctx.storage.delete(args.storageId);
+      }
+      return existing._id;
+    }
+
+    if (existing !== undefined) {
+      // Replace the stand-in (or a duplicate full from a retry). Keep the preview.
+      const replaced = existing.storageId;
+      await ctx.db.patch('photos', existing._id, { storageId: args.storageId, fullPending: undefined });
+      if (replaced !== existing.previewStorageId) await ctx.storage.delete(replaced);
+      return existing._id;
+    }
     return await ctx.db.insert('photos', {
       sessionId: session._id,
       storageId: args.storageId,

@@ -27,11 +27,17 @@ const MAX_SHOTS = 8;
 // an unknown key there falls back to the event default, so add the Python
 // side first. The colours here only paint the chip; the strip's real look is
 // defined in Python.
+//
+// The prepaid kiosk's "Preview frames" overlay shows public/frames/previews/
+// <key>.jpg, rendered by the print code itself. After adding or changing a
+// theme, regenerate them from the repo root:
+//   python3 photobooth_print.py --previews my-app/public/frames/previews
 const THEMES = [
   { key: 'thunderfest', label: 'Thunderfest', bg: '#003a70', fg: '#ffb81c' },
   { key: 'vikes', label: 'Go Vikes', bg: '#ffb81c', fg: '#003a70' },
   { key: 'popflash', label: 'Popflash', bg: '#ffde03', fg: '#000000' },
   { key: 'midnight', label: 'Midnight', bg: '#000000', fg: '#ffffff' },
+  { key: 'inspire', label: 'Inspire', bg: '#3b536d', fg: '#7ebec5' },
   { key: 'classic', label: 'Classic', bg: '#ffffff', fg: '#191919' },
 ] as const;
 const DEFAULT_THEME = 'thunderfest';
@@ -119,6 +125,24 @@ function render(cfg: Config): string {
       `<button type="button" class="theme${t.key === DEFAULT_THEME ? ' is-selected' : ''}" data-theme="${t.key}" ` +
       `style="background:${t.bg};color:${t.fg}" role="radio" aria-checked="${t.key === DEFAULT_THEME}">${t.label}</button>`,
   ).join('\n      ');
+  // Frame preview (prepaid kiosk only): a full-screen overlay with the
+  // selected strip and the same chips, so guests can flip through frames.
+  const preview = cfg.prepaid
+    ? `
+  <div id="preview" class="preview" hidden role="dialog" aria-modal="true" aria-label="Frame preview">
+    <div class="preview-strip"><img id="preview-img" alt=""><p id="preview-missing" class="preview-missing" hidden>No preview yet</p></div>
+    <div class="preview-side">
+      <span class="themes-label">YOUR STRIP WILL LOOK LIKE THIS</span>
+      <div id="preview-themes" class="themes preview-themes" role="radiogroup" aria-label="Strip frame">
+      ${themeChips}
+      </div>
+      <button id="preview-close" class="btn btn-ink display" type="button">Use this frame</button>
+    </div>
+  </div>`
+    : '';
+  const previewButton = cfg.prepaid
+    ? `\n      <button id="preview-open" class="preview-open" type="button">👀 Preview frames</button>`
+    : '';
 
   return `<!doctype html>
 <html lang="en">
@@ -154,7 +178,7 @@ function render(cfg: Config): string {
       <span class="themes-label">PICK YOUR FRAME</span>
       <div id="themes" class="themes" role="radiogroup" aria-label="Strip frame">
       ${themeChips}
-      </div>
+      </div>${previewButton}
     </div>
     <div class="nudge">
       <button id="start" class="start" type="button" disabled>
@@ -212,7 +236,7 @@ function render(cfg: Config): string {
       <p class="panel-body">Couldn’t start a session. Check the connection, then reload this screen.</p>
     </div>
     <button id="reload" class="btn btn-ink display" type="button">Reload</button>
-  </section>
+  </section>${preview}
 </div>
 <script>window.KIOSK = ${config};</script>
 <script src="/kiosk.js"></script>

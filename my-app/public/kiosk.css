@@ -616,3 +616,115 @@ body {
     opacity: 0.5;
   }
 }
+
+/* Frame preview (prepaid kiosk): a button under the picker opens a full-screen
+   overlay with the selected strip on the left and the chips on the right.
+   Safari 12: no flex gap, so spacing is margins. */
+.preview-open {
+  margin-top: 1.6vmin;
+  padding: 1vmin 2.4vmin;
+  border: 3px solid #000;
+  background: #fff;
+  color: #000;
+  font-family: inherit;
+  font-size: 2.1vmin;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  box-shadow: 4px 4px 0 0 #000;
+  cursor: pointer;
+  -webkit-appearance: none;
+  appearance: none;
+}
+.preview-open:active {
+  transform: translate(4px, 4px);
+  box-shadow: none;
+}
+.preview {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4vmin;
+  background: #ffde03;
+}
+.preview-strip {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 86vh;
+  margin-right: 5vmin;
+}
+.preview-strip img {
+  display: block;
+  height: 100%;
+  width: auto;
+  border: 4px solid #000;
+  box-shadow: 10px 10px 0 0 #000;
+  transform: rotate(-1.5deg);
+}
+.preview-missing {
+  padding: 4vmin;
+  border: 4px dashed #000;
+  font-size: 2.6vmin;
+  font-weight: 700;
+}
+.preview-side {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  max-width: 52vmin;
+}
+.preview-themes {
+  max-width: 52vmin;
+}
+
+/* A shot whose shutter fired but whose frame is still uploading (the Pi says
+   "got it" before the upload, so the kiosk never waits on Wi-Fi). The box keeps
+   its size; the photo pops in when it lands. */
+.big-frame.is-developing,
+.slot.is-developing,
+.tile.is-developing {
+  position: relative;
+  background: #fff;
+}
+.big-frame.is-developing img,
+.tile.is-developing img {
+  visibility: hidden;
+}
+.big-frame.is-developing::after,
+.slot.is-developing::after,
+.tile.is-developing::after {
+  content: 'Developing…';
+  position: absolute;
+  top: 50%;
+  left: 0;
+  right: 0;
+  margin-top: -0.6em;
+  text-align: center;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  animation: kiosk-developing 1.2s ease-in-out infinite;
+}
+.big-frame.is-developing::after {
+  font-size: 4vmin;
+}
+.slot.is-developing::after,
+.tile.is-developing::after {
+  font-size: 1.6vmin;
+}
+@keyframes kiosk-developing {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 1;
+  }
+}

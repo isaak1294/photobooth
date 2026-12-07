@@ -8,6 +8,7 @@
  * @module
  */
 
+import type * as boothLock from "../boothLock.js";
 import type * as captureStatus from "../captureStatus.js";
 import type * as captures from "../captures.js";
 import type * as http from "../http.js";
@@ -28,6 +29,7 @@ import type {
 } from "convex/server";
 
 declare const fullApi: ApiFromModules<{
+  boothLock: typeof boothLock;
   captureStatus: typeof captureStatus;
   captures: typeof captures;
   http: typeof http;

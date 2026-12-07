@@ -17,6 +17,12 @@ export default defineSchema({
     // Minted by /prepaid-kiosk: the event is paid for up front, so this session
     // may shoot with no `payments` row even while SQUARE_PRICE_CENTS is set.
     prepaid: v.optional(v.boolean()),
+    // The phone that scanned this session's QR first (a random id it keeps in
+    // localStorage). The booth screen watches for the claim and swaps in a
+    // fresh QR, so each guest gets their own session; only this phone may
+    // shoot, though anyone with the link can still view the photos.
+    claimedBy: v.optional(v.string()),
+    claimedAt: v.optional(v.number()),
   }).index('by_token', ['token']),
 
   // A captured frame. The image bytes live in Convex file storage; we keep the
@@ -31,6 +37,13 @@ export default defineSchema({
     // Optional: frames captured before strips existed have neither.
     burstId: v.optional(v.string()),
     seq: v.optional(v.number()),
+    // A ~640px copy the Pi uploads BEFORE the full frame, so screens can show
+    // the shot within a second even on slow venue uplink. Absent on frames
+    // uploaded without one (old listener, no Pillow on the Pi, no burstId).
+    previewStorageId: v.optional(v.id('_storage')),
+    // True while only the preview has arrived: `storageId` then points at the
+    // preview too, and AI renders wait for the full frame.
+    fullPending: v.optional(v.boolean()),
   }).index('by_session', ['sessionId']),
 
   // The styles a guest can pick. Seeded as a handful of rows; the render action
@@ -66,6 +79,11 @@ export default defineSchema({
     // Strip theme the guest picked on the kiosk (a key in photobooth_print.py's
     // THEMES). Rides along to the Pi's print job; absent means the event default.
     theme: v.optional(v.string()),
+    // How long the Pi waits between claiming the request and firing. The kiosk
+    // shows its own 3-2-1 before it even sends the request, so it asks for 0;
+    // the phone/booth-screen flow counts down AFTER the claim, so it asks for
+    // 3000. Absent: the Pi's COUNTDOWN_MS.
+    countdownMs: v.optional(v.number()),
   })
     .index('by_status', ['status'])
     .index('by_session', ['sessionId']),

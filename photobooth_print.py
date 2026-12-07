@@ -133,6 +133,11 @@ class StripLayout:
     # Ornament drawn either side of the big footer line: "bolt", "star" or "".
     footer_ornament: str = ""
     ornament_colour: RGB = (255, 184, 28)
+    # Logo filename (see find_asset) drawn in place of the big footer line,
+    # recoloured to footer_colour through its alpha. The subtext still goes
+    # under it. If the file can't be found the strip falls back to footer_text,
+    # so keep a sensible title on logo themes too.
+    footer_logo: str = ""
 
 
 # UVic Vikes navy + gold. Approximations of the brand Pantones (2955 C / 1235 C),
@@ -144,6 +149,9 @@ POP_YELLOW: RGB = (255, 222, 3)
 POP_PINK: RGB = (255, 45, 149)
 INK: RGB = (0, 0, 0)
 PAPER: RGB = (255, 255, 255)
+# INSPIRE UVic (inspireuvic.org): the site's slate header and teal accent.
+INSPIRE_SLATE: RGB = (59, 83, 109)
+INSPIRE_TEAL: RGB = (126, 190, 197)
 
 # Keys are what the kiosk sends on each capture (app/kiosk/route.ts lists them
 # for the picker) and what the print job carries; keep them stable. An unknown
@@ -198,6 +206,20 @@ THEMES: dict[str, StripLayout] = {
         footer_subcolour=PAPER,
         cell_border_mm=0.4,
         cell_border_colour=PAPER,
+    ),
+    # INSPIRE UVic: slate field, teal keylines, their white tree logo over the
+    # tagline. The logo needs more height than a text title, so the footer is
+    # 20mm; each cell gives up ~1.5mm against the 14mm themes.
+    "inspire": StripLayout(
+        footer_mm=20.0,
+        footer_text="INSPIRE",
+        footer_subtext="STEM FOR SOCIAL IMPACT",
+        background=INSPIRE_SLATE,
+        footer_colour=PAPER,
+        footer_subcolour=INSPIRE_TEAL,
+        cell_border_mm=0.6,
+        cell_border_colour=INSPIRE_TEAL,
+        footer_logo="inspire-logo.png",
     ),
     # Plain white strip, dark caption. What the booth printed before themes.
     "classic": StripLayout(),
@@ -355,17 +377,23 @@ def build_strip(
         )
 
     if layout.footer_text:
-        _draw_footer(draw, layout, width, height, bottom, footer, cell_w)
+        _draw_footer(strip, draw, layout, width, height, bottom, footer, cell_w)
     return strip
 
 
 def _draw_footer(
+    strip: Image.Image,
     draw: ImageDraw.ImageDraw, layout: StripLayout, width: int, height: int, bottom: int, footer: int, cell_w: int
 ) -> None:
     """The caption band at the bottom of the strip: one big line, an optional
     small line, and optional lightning bolts flanking the big one."""
     top = height - bottom - footer
     has_sub = bool(layout.footer_subtext)
+
+    logo = _load_logo(layout.footer_logo) if layout.footer_logo else None
+    if logo is not None:
+        _draw_logo_footer(strip, draw, layout, logo, width, top, footer, cell_w)
+        return
 
     # Bolts take a square zone at each end of the band; the text fits between.
     bolt_h = int(footer * (0.62 if has_sub else 0.8))
@@ -412,6 +440,83 @@ def _draw_footer(
             _draw_star(draw, right_x + bolt_w // 2, top_y + bolt_h // 2, bolt_h // 2, layout.ornament_colour)
         else:
             raise ValueError(f"unknown footer_ornament {layout.footer_ornament!r}")
+
+
+# Where footer logos are looked up, in order. On the Pi everything sits in one
+# flat directory beside this file (deploy-to-pi.sh copies the logo there); in
+# the repo the logo lives with the kiosk's assets, which is also what the
+# frame previews show, so there is one copy of each logo.
+_HERE = Path(__file__).resolve().parent
+ASSET_DIRS = (_HERE, _HERE / "my-app" / "public" / "frames")
+
+
+def find_asset(name: str) -> Path | None:
+    for directory in ASSET_DIRS:
+        path = directory / name
+        if path.is_file():
+            return path
+    return None
+
+
+_logo_cache: dict[str, Image.Image | None] = {}
+
+
+def _load_logo(name: str) -> Image.Image | None:
+    """The logo's alpha channel, trimmed to its visible pixels — it is used as a
+    stencil, so the file's own colour doesn't matter. None (and one warning)
+    when it's missing or unreadable: the strip then prints the text title."""
+    if name not in _logo_cache:
+        path = find_asset(name)
+        mask = None
+        if path is None:
+            log.warning("footer logo %r not found in %s; printing the text title", name, [str(d) for d in ASSET_DIRS])
+        else:
+            try:
+                with Image.open(path) as img:
+                    rgba = img.convert("RGBA")
+                alpha = rgba.getchannel("A")
+                if alpha.getextrema() == (255, 255):
+                    # No transparency: treat light pixels as the logo.
+                    alpha = rgba.convert("L")
+                box = alpha.getbbox()
+                mask = alpha.crop(box) if box else None
+            except OSError as exc:
+                log.warning("footer logo %s unreadable (%s); printing the text title", path, exc)
+        _logo_cache[name] = mask
+    return _logo_cache[name]
+
+
+def _draw_logo_footer(
+    strip: Image.Image,
+    draw: ImageDraw.ImageDraw,
+    layout: StripLayout,
+    logo: Image.Image, width: int, top: int, footer: int, cell_w: int
+) -> None:
+    """Logo centred in the band, recoloured to footer_colour, subtext under it."""
+    pad = int(footer * 0.06)
+    if layout.footer_subtext:
+        sub_font, sub_box = _fit_text(draw, layout.footer_subtext, cell_w, int(footer * 0.11))
+        sub_w, sub_h = sub_box[2] - sub_box[0], sub_box[3] - sub_box[1]
+        gap = int(footer * 0.05)
+    else:
+        sub_font = sub_box = None
+        sub_w = sub_h = gap = 0
+
+    max_h = footer - 2 * pad - gap - sub_h
+    scale = min(max_h / logo.height, cell_w / logo.width)
+    size = (max(1, round(logo.width * scale)), max(1, round(logo.height * scale)))
+    mask = logo.resize(size, Image.LANCZOS)
+
+    block_top = top + (footer - (size[1] + gap + sub_h)) // 2
+    ink = Image.new("RGB", size, layout.footer_colour)
+    strip.paste(ink, ((width - size[0]) // 2, block_top), mask)
+    if sub_font is not None and sub_box is not None:
+        draw.text(
+            ((width - sub_w) // 2 - sub_box[0], block_top + size[1] + gap - sub_box[1]),
+            layout.footer_subtext,
+            font=sub_font,
+            fill=layout.footer_subcolour,
+        )
 
 
 # A lightning bolt in a unit box, top-left origin. Zig down-left, kick out to
@@ -876,6 +981,25 @@ def _placeholder(i: int, size=(1200, 800)) -> Image.Image:
     return img
 
 
+PREVIEW_WIDTH_PX = 360
+
+
+def write_previews(out_dir: Path) -> None:
+    """One strip per theme, with placeholder photos, at the nominal postcard
+    geometry (no PPD, no overscan, no env margins) — what a guest picks from,
+    not a calibration. Scaled down and saved as JPEG: the kiosk iPad is old."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    sheet_w, sheet_h = mm_to_px(NOMINAL_SHEET_MM[0]), mm_to_px(NOMINAL_SHEET_MM[1])
+    strip_w = sheet_w // SheetLayout().strips_per_sheet
+    for name, layout in THEMES.items():
+        photos = [_placeholder(i) for i in range(layout.photos)]
+        strip = build_strip(photos, strip_w, sheet_h, layout)
+        size = (PREVIEW_WIDTH_PX, round(sheet_h * PREVIEW_WIDTH_PX / strip_w))
+        path = out_dir / f"{name}.jpg"
+        strip.resize(size, Image.LANCZOS).save(path, quality=88, optimize=True)
+        print(f"preview: {path}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Compose (and optionally print) a booth sheet.")
     parser.add_argument("photos", nargs="*", type=Path, help="source frames, in order")
@@ -896,9 +1020,20 @@ def main() -> None:
         "read BOOTH_OVERSCAN_*_MM off it)",
     )
     parser.add_argument("--print", dest="do_print", action="store_true")
+    parser.add_argument(
+        "--previews",
+        type=Path,
+        metavar="DIR",
+        help="write one preview strip per theme (DIR/<theme>.jpg) for the kiosk's frame preview, then exit. "
+        "Re-run after changing THEMES: python3 photobooth_print.py --previews my-app/public/frames/previews",
+    )
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+
+    if args.previews:
+        write_previews(args.previews)
+        return
 
     sheet_px = read_page_size_px(args.printer, args.page_size)
     if args.calibrate:

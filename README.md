@@ -43,12 +43,12 @@ reached the server on — which on a LAN dev server is the machine's IP, i.e.
 what a phone on the same Wi-Fi needs. `/kiosk?demo=1` runs the whole loop with
 a simulated booth.
 
-The kiosk owns the countdown. The Pi runs with `COUNTDOWN_MS=0` (see
-`pi/README.md`) and shoots ~1.5–2s after it sees a request, so the kiosk sends
-the request `SHUTTER_LEAD_MS` (1.8s) before its on-screen count hits zero and
-the shutter lands on "SMILE". If the Pi were left at the old 3000ms default the
-shot would land ~3s late and "SMILE" would hold until it did — not broken, just
-slow.
+The kiosk owns the countdown. Its requests carry `countdownMs: 0`, so the Pi
+shoots ~1.5–2s after it sees one, whatever its own `COUNTDOWN_MS` says (see
+`pi/README.md`); the kiosk sends the request `SHUTTER_LEAD_MS` (1.8s) before
+its on-screen count hits zero and the shutter lands on "SMILE". "Got it!"
+follows as soon as the frame is on the Pi's disk — the upload runs in the
+background and each strip slot fills in when its frame arrives.
 
 **Printing is automatic.** Every kiosk capture carries `{burstId, seq,
 framesTotal}`; when the Pi writes the 4th frame it drops a print job on its
@@ -161,9 +161,10 @@ Three calls are the entire frontend contract:
 → uploading → complete`, or `failed` with the reason — so a UI can show real
 per-stage progress instead of a spinner.
 
-The countdown belongs in the **frontend**, before `requestCapture` is called.
-The Pi has its own `COUNTDOWN_MS` (set it to `0` when the UI counts) — if both
-count, the guest waits twice.
+Each request carries the Pi-side wait (`countdownMs`): 0 from the kiosk, which
+counts before calling `requestCapture`; 3000 from the phone, whose 3-2-1 runs on
+the booth screen after the Pi claims the request. Nobody counts twice, and the
+Pi's `COUNTDOWN_MS` is only a fallback.
 
 ## The Pi
 

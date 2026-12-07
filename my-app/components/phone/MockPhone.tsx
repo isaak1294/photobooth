@@ -204,6 +204,8 @@ export function MockPhone() {
           onShotsChange={setShots}
           burst={captureBusy ? burst : null}
           disabled={false}
+          boothBusy={false}
+          yourTurn={false}
           onCapture={() => void runCapture()}
         />
 

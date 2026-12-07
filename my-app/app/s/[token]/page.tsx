@@ -14,6 +14,7 @@ import { StylePicker, type ThemeJob } from '@/components/phone/StylePicker';
 import { WelcomeSplash } from '@/components/phone/WelcomeSplash';
 import { NOBOOTH } from '@/lib/nobooth';
 import { api } from '../../../convex/_generated/api';
+import { holdsBooth } from '../../../convex/boothLock';
 import type { Id } from '../../../convex/_generated/dataModel';
 
 // Matches the Pi's default COUNTDOWN_MS. Only cosmetic: the numerals tick on a
@@ -24,6 +25,24 @@ const COUNTDOWN_SECONDS = 3;
 const SAVED_FLASH_MS = 1200;
 // How long the welcome splash holds before fading (skipped on reloads).
 const WELCOME_MS = 2200;
+// How long "Your turn!" stays up after someone else's run frees the booth.
+const YOUR_TURN_MS = 6000;
+
+// A random id this browser keeps, so the session knows which phone scanned it
+// (sessions.claimSession). Not a secret and not an identity — just "same phone".
+function getDeviceId(): string {
+  const key = 'pb-device';
+  try {
+    const existing = window.localStorage.getItem(key);
+    if (existing && /^[\w-]{8,64}$/.test(existing)) return existing;
+    const fresh = crypto.randomUUID();
+    window.localStorage.setItem(key, fresh);
+    return fresh;
+  } catch {
+    // Private mode with storage blocked: a per-tab id still claims the session.
+    return crypto.randomUUID();
+  }
+}
 
 // The phone surface, opened from the QR at /s/<token>. Everything here is a live
 // Convex subscription — photos, theme derivation, and render results appear with
@@ -46,6 +65,8 @@ function LivePhone() {
   const stylesQuery = useQuery(api.styles.listStyles, { token });
   const themeRequest = useQuery(api.themes.latestThemeRequest, { token });
   const requestCapture = useMutation(api.captures.requestCapture);
+  const claimSession = useMutation(api.sessions.claimSession);
+  const boothActivity = useQuery(api.captures.boothActivity, {});
   const requestRender = useMutation(api.renders.requestRender);
   const generateUploadUrl = useMutation(api.themes.generateUploadUrl);
   const requestTheme = useMutation(api.themes.requestTheme);
@@ -69,6 +90,55 @@ function LivePhone() {
     };
   }, [token]);
   const splashEl = splash !== 'gone' ? <WelcomeSplash stage={splash === 'leaving' ? 'leaving' : 'showing'} /> : null;
+
+  // --- claim -------------------------------------------------------------------
+  // Opening the page claims the session for this phone; that claim is also what
+  // tells the booth screen to swap in a fresh QR for the next guest. `owner` is
+  // null until the claim answers.
+  const deviceIdRef = useRef<string | null>(null);
+  const [owner, setOwner] = useState<boolean | null>(null);
+  useEffect(() => {
+    const id = getDeviceId();
+    deviceIdRef.current = id;
+    let cancelled = false;
+    claimSession({ token, deviceId: id })
+      .then((result) => {
+        if (!cancelled) setOwner(result?.owner ?? null);
+      })
+      .catch((error: unknown) => {
+        // Let the mutation decide at press time rather than locking a guest out.
+        console.error('Claim failed', error);
+        if (!cancelled) setOwner(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [claimSession, token]);
+
+  // --- booth lock ----------------------------------------------------------------
+  // Someone else's run holds the camera (convex/boothLock.ts). The query can't
+  // see the clock, so a 1s tick lets a stale or finished run release here too.
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const interval = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(interval);
+  }, []);
+  const boothBusy =
+    session != null &&
+    boothActivity != null &&
+    boothActivity.sessionId !== session.sessionId &&
+    holdsBooth(boothActivity, now);
+  // "Your turn!" — the moment the booth frees up after we were waiting on it.
+  const [yourTurnUntil, setYourTurnUntil] = useState(0);
+  const wasBusy = useRef(false);
+  useEffect(() => {
+    if (wasBusy.current && !boothBusy) {
+      setYourTurnUntil(Date.now() + YOUR_TURN_MS);
+      if (typeof navigator.vibrate === 'function') navigator.vibrate([80, 60, 80]);
+    }
+    wasBusy.current = boothBusy;
+  }, [boothBusy]);
+  const yourTurn = !boothBusy && now < yourTurnUntil;
 
   // --- capture state ---------------------------------------------------------
   // Set on press: the capture request the session showed BEFORE this press, so
@@ -121,6 +191,10 @@ function LivePhone() {
           burstId: burstRef.current.id,
           seq,
           framesTotal: burstRef.current.total,
+          // The phone and booth screen count down after the Pi claims the
+          // request, so the Pi waits the same 3s before firing.
+          countdownMs: COUNTDOWN_SECONDS * 1000,
+          ...(deviceIdRef.current !== null ? { deviceId: deviceIdRef.current } : {}),
         });
       } catch (error) {
         console.error('Capture request failed', error);
@@ -151,11 +225,13 @@ function LivePhone() {
     return () => window.clearInterval(interval);
   }, [countingRequestId]);
 
-  // After a capture completes, let "Saved ✓" breathe, then either fire the next
-  // burst shot or settle back to idle.
+  // After a shot lands, let "Got it!" breathe, then either fire the next burst
+  // shot or settle back to idle. "Lands" is `uploading`: the shutter has fired
+  // and the frame is safe on the Pi, which uploads it in the background — so
+  // the next countdown never waits on venue Wi-Fi.
   useEffect(() => {
-    if (capture === null || capture.status !== 'complete' || pressState === null) return;
-    const key = `${capture.requestId}:complete`;
+    if (capture === null || !isLanded(capture.status) || pressState === null) return;
+    const key = `${capture.requestId}:landed`;
     if (dismissedKey === key) return;
 
     const timer = window.setTimeout(() => {
@@ -198,7 +274,7 @@ function LivePhone() {
   const phase: CapturePhase = (() => {
     if (requestError !== null) return { kind: 'failed', error: requestError };
     if (capture === null) return pressState !== null ? { kind: 'starting' } : { kind: 'idle' };
-    const key = `${capture.requestId}:${capture.status}`;
+    const key = `${capture.requestId}:landed`;
 
     switch (capture.status) {
       case 'pending':
@@ -211,7 +287,6 @@ function LivePhone() {
       case 'capturing':
         return { kind: 'capturing' };
       case 'uploading':
-        return { kind: 'uploading' };
       case 'complete':
         // A press is in flight and the flash hasn't played: show "Saved ✓".
         // Without a press this status is history (or a reload mid-capture).
@@ -254,7 +329,8 @@ function LivePhone() {
   }
   const galleryPhotos = photos.map((photo) => ({
     _id: photo._id,
-    url: photo.url,
+    // Thumbnails: the Pi's small preview, which also lands seconds earlier.
+    url: photo.previewUrl ?? photo.url,
     aiCount: renderStats.get(photo._id)?.done ?? 0,
     aiBusy: renderStats.get(photo._id)?.busy ?? false,
   }));
@@ -360,7 +436,8 @@ function LivePhone() {
 
   // --- handlers --------------------------------------------------------------
   function onCapture() {
-    if (captureBusy || isReconnecting) return;
+    if (captureBusy || isReconnecting || boothBusy) return;
+    setYourTurnUntil(0);
     setRequestError(null);
     burstRef.current = { id: crypto.randomUUID(), remaining: shots - 1, total: shots };
     setBurstInfo(shots > 1 ? { index: 1, total: shots } : null);
@@ -444,14 +521,20 @@ function LivePhone() {
       )}
 
       <div className="flex flex-col gap-5">
-        <CapturePanel
-          phase={phase}
-          shots={shots}
-          onShotsChange={setShots}
-          burst={captureBusy ? burstInfo : null}
-          disabled={isReconnecting}
-          onCapture={onCapture}
-        />
+        {owner === false ? (
+          <ViewOnlyNotice />
+        ) : (
+          <CapturePanel
+            phase={phase}
+            shots={shots}
+            onShotsChange={setShots}
+            burst={captureBusy ? burstInfo : null}
+            disabled={isReconnecting || owner === null}
+            boothBusy={boothBusy && !captureBusy}
+            yourTurn={yourTurn && !captureBusy}
+            onCapture={onCapture}
+          />
+        )}
 
         <PrintTicket state={session.print} />
 
@@ -491,7 +574,9 @@ function LivePhone() {
             selectedStyleId={selectedStyleId}
             isLoading={stylesQuery === undefined}
             isGenerating={isGenerating}
-            isDisabled={isGenerating || isReconnecting}
+            // The full frame follows its preview by a few seconds; styling
+            // waits for it (renders.requestRender refuses a preview).
+            isDisabled={isGenerating || isReconnecting || !selectedPhoto.ready}
             error={renderSubmissionError}
             themeJob={themeJob}
             onSelect={(styleId) => {
@@ -507,6 +592,27 @@ function LivePhone() {
       </div>
     </main>
   );
+}
+
+// Someone opened a session another phone already scanned (a shared link, or a
+// friend scanning over a shoulder). They can browse the photos; shooting belongs
+// to the phone that scanned, and the booth is already showing a fresh code.
+function ViewOnlyNotice() {
+  return (
+    <section className="pop-frame bg-pop-paper p-4" aria-label="Booth camera">
+      <p className="font-display text-sm uppercase">Viewing someone&apos;s photos</p>
+      <p className="mt-2 text-sm font-bold">
+        This code was already scanned on another phone, so only that phone can take photos here.
+      </p>
+      <p className="mt-3 border-2 border-pop-ink bg-pop-yellow px-3 py-2 text-center text-sm font-bold uppercase">
+        Want your own? Scan the QR on the booth screen.
+      </p>
+    </section>
+  );
+}
+
+function isLanded(status: string) {
+  return status === 'uploading' || status === 'complete';
 }
 
 function Centered({ children }: { children: React.ReactNode }) {

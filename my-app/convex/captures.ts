@@ -1,6 +1,8 @@
 import { ConvexError, v } from 'convex/values';
 import { mutation, query } from './_generated/server';
+import type { Doc } from './_generated/dataModel';
 import { captureStatus, ACTIVE_CAPTURE_STATUSES } from './captureStatus';
+import { BOOTH_BUSY_MESSAGE, holdsBooth } from './boothLock';
 import { isSessionPaid, paymentConfig } from './paymentConfig';
 
 // PHONE/KIOSK -> writes the shutter signal. Called by the Take Picture button.
@@ -24,15 +26,26 @@ export const requestCapture = mutation({
     // Strip theme key from the kiosk's picker. Validated to a short slug: it
     // ends up in a filename-adjacent JSON job on the Pi and in a log line.
     theme: v.optional(v.string()),
+    // The phone's device id (see sessions.claimSession). When given, only the
+    // phone that claimed the session may shoot. The kiosk passes none.
+    deviceId: v.optional(v.string()),
+    // Pi-side countdown for this request (see schema.captureRequests).
+    countdownMs: v.optional(v.number()),
   },
   returns: v.id('captureRequests'),
-  handler: async (ctx, { token, burstId, seq, framesTotal, theme }) => {
+  handler: async (ctx, { token, burstId, seq, framesTotal, theme, deviceId, countdownMs }) => {
     if (theme !== undefined && !/^[a-z0-9-]{1,32}$/.test(theme)) throw new ConvexError('Invalid theme');
+    if (countdownMs !== undefined && !(Number.isInteger(countdownMs) && countdownMs >= 0 && countdownMs <= 10_000)) {
+      throw new ConvexError('Invalid countdown');
+    }
     const session = await ctx.db
       .query('sessions')
       .withIndex('by_token', (q) => q.eq('token', token))
       .unique();
     if (session === null) throw new ConvexError('Unknown session token');
+    if (deviceId !== undefined && session.claimedBy !== undefined && session.claimedBy !== deviceId) {
+      throw new ConvexError('Only the phone that scanned this code can take photos. Scan the booth screen to start your own.');
+    }
 
     // Enforce payment HERE, not only in the kiosk's disabled button: this is the
     // one mutation every shutter (kiosk, phone) goes through. With no price
@@ -49,6 +62,15 @@ export const requestCapture = mutation({
       throw new ConvexError('A capture is already in progress for this session');
     }
 
+    // One camera: refuse while ANOTHER session's run holds the booth, including
+    // the gaps between the shots of its strip (boothLock.ts). Reading the newest
+    // request also makes two guests pressing at once conflict and retry, so the
+    // second one sees the first one's row and is refused.
+    const latest = await ctx.db.query('captureRequests').order('desc').first();
+    if (latest !== null && latest.sessionId !== session._id && holdsBooth(toActivity(latest), Date.now())) {
+      throw new ConvexError(BOOTH_BUSY_MESSAGE);
+    }
+
     return await ctx.db.insert('captureRequests', {
       sessionId: session._id,
       status: 'pending',
@@ -57,9 +79,43 @@ export const requestCapture = mutation({
       ...(seq !== undefined ? { seq } : {}),
       ...(framesTotal !== undefined ? { framesTotal } : {}),
       ...(theme !== undefined ? { theme } : {}),
+      ...(countdownMs !== undefined ? { countdownMs } : {}),
     });
   },
 });
+
+// BOOTH SCREEN + PHONES -> what the camera is doing right now: the newest
+// capture request anywhere, with no token. The booth screen turns it into the
+// big countdown; phones use it (with boothLock.holdsBooth and their own clock)
+// to show "booth in use" before the guest even presses.
+export const boothActivity = query({
+  args: {},
+  returns: v.union(
+    v.null(),
+    v.object({
+      requestId: v.id('captureRequests'),
+      sessionId: v.id('sessions'),
+      status: captureStatus,
+      seq: v.union(v.number(), v.null()),
+      framesTotal: v.union(v.number(), v.null()),
+      updatedAt: v.number(),
+    }),
+  ),
+  handler: async (ctx) => {
+    const latest = await ctx.db.query('captureRequests').order('desc').first();
+    return latest === null ? null : { requestId: latest._id, ...toActivity(latest) };
+  },
+});
+
+function toActivity(r: Doc<'captureRequests'>) {
+  return {
+    sessionId: r.sessionId,
+    status: r.status,
+    seq: r.seq ?? null,
+    framesTotal: r.framesTotal ?? null,
+    updatedAt: r.updatedAt,
+  };
+}
 
 // The booth (Pi) authenticates with a shared secret rather than a session token,
 // because it watches ALL sessions' pending requests and each request tells it
@@ -90,6 +146,7 @@ export const pendingCaptures = query({
       seq: v.union(v.number(), v.null()),
       framesTotal: v.union(v.number(), v.null()),
       theme: v.union(v.string(), v.null()),
+      countdownMs: v.union(v.number(), v.null()),
       // When the request was written. A request that sat pending while the Pi
       // was offline is not a guest still standing there — the listener expires
       // it rather than shooting it.
@@ -114,6 +171,7 @@ export const pendingCaptures = query({
           seq: r.seq ?? null,
           framesTotal: r.framesTotal ?? null,
           theme: r.theme ?? null,
+          countdownMs: r.countdownMs ?? null,
           createdAt: r._creationTime,
         });
       }

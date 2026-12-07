@@ -5,7 +5,15 @@
 //
 // Flow: phone taps Take Photos -> captures.requestCapture writes a `pending`
 // row -> this subscription fires -> we claim it (advance status, to dedupe) ->
-// shoot -> save to disk -> POST the frame to /upload -> it appears on the phone.
+// shoot -> save to disk -> mark `uploading` -> POST a small preview, then the
+// full frame, to /upload -> mark `complete`.
+//
+// SPEED. Screens treat `uploading` as "got it" and start the next countdown
+// right away, so everything after the shutter that touches the network runs
+// in the BACKGROUND: the next shot never waits on venue Wi-Fi. The preview
+// (~640px, ~60KB) goes up first so the shot appears on screens within a second
+// even when the full ~1MB frame takes several. Each request logs a ⏱ line with
+// per-step timings, so a slow stage is visible in `journalctl -u booth-capture`.
 //
 // PRINTING. A strip is four frames, and the phone fires them ONE AT A TIME
 // (press -> shot -> "Got it!" -> next shot), so each arrives as its own capture
@@ -24,8 +32,11 @@
 //   CONVEX_SITE_URL  the HTTP actions URL (NEXT_PUBLIC_CONVEX_SITE_URL)
 //   BOOTH_SECRET     shared secret; must match the Convex `BOOTH_SECRET` env var
 //   BOOTH_SPOOL_DIR  optional, default /var/lib/booth
-//   COUNTDOWN_MS     optional, default 3000 (the frontend owns the countdown, so
-//                    the Pi runbook sets this to 0)
+//   COUNTDOWN_MS     optional, default 3000. Only a FALLBACK now: each request
+//                    carries its own countdownMs (kiosk 0, phone/booth 3000),
+//                    so one Pi serves both without reconfiguring
+//   PREVIEW_PX       optional, default 640; 0 disables the preview upload
+//                    (needs python3-pil, which the print agent needs anyway)
 //   BOOTH_SHUTTER / BOOTH_GAIN / BOOTH_AWBGAINS
 //                    optional 3A locks — see the note above buildCameraArgs()
 //
@@ -93,61 +104,140 @@ function withCamera(job) {
 
 client.onUpdate(anyApi.captures.pendingCaptures, { secret: SECRET }, async (rows) => {
   for (const row of rows) {
-    const { requestId, token } = row;
+    const { requestId } = row;
     if (inFlight.has(requestId)) continue;
     inFlight.add(requestId);
+    const t = stopwatch(requestId);
+    let framePath = null;
     try {
       const age = Date.now() - row.createdAt;
       if (age > STALE_REQUEST_MS) {
         console.warn(`⏭  expiring request ${requestId}: ${Math.round(age / 1000)}s old, nobody is waiting`);
         await setStatus(requestId, 'failed', 'Expired before the booth saw it');
+        inFlight.delete(requestId);
         continue;
       }
+      t.lap('queue', Math.max(0, Math.round(age)));
 
       // Advancing past `pending` also claims it (drops it from pendingCaptures),
       // so a re-fired subscription won't double-shoot.
       await setStatus(requestId, 'counting_down');
+      t.lap('claim');
       // Start the camera DURING the countdown: rpicam's -t is preview/AE settle
       // time, so the sensor warms up while the phone shows 3-2-1 and the shutter
       // fires right as the count ends — instead of a second 3s wait after
       // "Smile!". (If a previous shot still holds the camera, withCamera queues
       // this one and the shutter lands late; that only happens on overlapping
       // requests, which the phone doesn't produce.)
-      const framePath = frameDestination(row);
-      const shot = withCamera(() => capturePhoto(framePath));
-      await countdown();
+      framePath = frameDestination(row);
+      const waitMs = row.countdownMs ?? COUNTDOWN_MS;
+      const shot = withCamera(() => capturePhoto(framePath, waitMs));
+      await countdown(waitMs);
       await setStatus(requestId, 'capturing');
+      t.lap('countdown');
       await shot;
+      t.lap('camera+disk');
 
       // The frame is now durable on local disk. If it completes a strip, hand it
       // to the printer NOW — before the upload, which can be slow or fail
       // outright. Paper must never wait on the network.
       await maybeDropPrintJob(row, framePath);
+      t.lap('print-spool');
 
+      // "Got it": screens move on to the next shot from here.
       await setStatus(requestId, 'uploading');
-      await uploadPhoto(row, await readFile(framePath));
-      // Only mark complete AFTER the upload succeeded.
-      await setStatus(requestId, 'complete');
-      console.log(`✅ complete for ${token}`);
+      t.lap('got-it');
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       await setStatus(requestId, 'failed', msg).catch(() => {});
       console.error('capture failed:', msg);
-    } finally {
+      t.done('FAILED');
       inFlight.delete(requestId);
+      continue;
     }
+
+    // Background: the loop goes straight back to the camera for the next row.
+    void deliver(row, framePath, t).finally(() => inFlight.delete(requestId));
   }
 });
 
-// Pre-shutter pause, for a surface that has no countdown of its own (the phone's
-// Take Picture button). The BOOTH runs its own 3-2-1 on screen before the
-// request is ever written, so counting again here just adds dead air after the
-// number hits 1 — set COUNTDOWN_MS=0 when the booth is the shutter.
+// Preview first (screens show it), then the full frame (downloads, AI styles),
+// then `complete`. A failure here is after the guest was told "got it" and the
+// strip is already spooled, so the error says the photo exists.
+async function deliver(row, framePath, t) {
+  try {
+    const full = await readFile(framePath);
+    if (PREVIEW_PX > 0 && row.burstId !== null && row.seq !== null) {
+      try {
+        const preview = await makePreview(framePath);
+        t.lap('preview-make');
+        await withRetry(() => uploadPhoto(row, preview, 'preview'));
+        t.lap(`preview-up ${kb(preview)}`);
+      } catch (err) {
+        // Not fatal: the full frame still goes up, just later on screen.
+        console.warn(`preview skipped for ${row.requestId}:`, err instanceof Error ? err.message : err);
+      }
+    }
+    await withRetry(() => uploadPhoto(row, full, 'full'));
+    t.lap(`full-up ${kb(full)}`);
+    await setStatus(row.requestId, 'complete');
+    t.done('complete');
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    await setStatus(row.requestId, 'failed', `Photo taken (and printed if it finished a strip) but the upload failed: ${msg}`).catch(() => {});
+    console.error('upload failed:', msg);
+    t.done('UPLOAD FAILED');
+  }
+}
+
+// Venue Wi-Fi drops packets; one blip shouldn't cost a guest their photo.
+async function withRetry(fn, delays = [1000, 3000, 8000]) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (attempt >= delays.length) throw err;
+      console.warn(`retrying in ${delays[attempt]}ms:`, err instanceof Error ? err.message : err);
+      await new Promise((r) => setTimeout(r, delays[attempt]));
+    }
+  }
+}
+
+// ⏱ <request> queue 140ms · claim 95ms · countdown 3002ms · camera+disk 610ms ·
+//   print-spool 2ms · got-it 88ms · preview-make 240ms · preview-up 58KB 410ms ·
+//   full-up 812KB 2380ms → complete (total 9.8s, got-it at 3.9s)
+function stopwatch(requestId) {
+  const start = Date.now();
+  let last = start;
+  let gotItAt = null;
+  const laps = [];
+  return {
+    lap(name, ms) {
+      const now = Date.now();
+      laps.push(`${name} ${ms ?? now - last}ms`);
+      if (name === 'got-it') gotItAt = now - start;
+      last = now;
+    },
+    done(outcome) {
+      const total = ((Date.now() - start) / 1000).toFixed(1);
+      const gotIt = gotItAt === null ? '' : `, got-it at ${(gotItAt / 1000).toFixed(1)}s`;
+      console.log(`⏱ ${requestId} ${laps.join(' · ')} → ${outcome} (total ${total}s${gotIt})`);
+    },
+  };
+}
+
+const kb = (bytes) => `${Math.round(bytes.length / 1024)}KB`;
+
+// Pre-shutter pause. Each request says how long (countdownMs): the phone and
+// booth screen run their 3-2-1 after the claim, so they ask for 3000; the kiosk
+// runs its own before the request is written, so it asks for 0 — counting again
+// would add dead air after its number hits 1. COUNTDOWN_MS is the fallback for
+// requests from an older frontend that doesn't say.
 const COUNTDOWN_MS = Number(process.env.COUNTDOWN_MS ?? 3000);
 
-async function countdown() {
-  if (COUNTDOWN_MS <= 0) return;
-  await new Promise((r) => setTimeout(r, COUNTDOWN_MS));
+async function countdown(ms) {
+  if (ms <= 0) return;
+  await new Promise((r) => setTimeout(r, ms));
 }
 
 // --------------------------------------------------------------------------
@@ -222,7 +312,7 @@ function buildCameraArgs(outPath, warmupMs) {
   return args;
 }
 
-async function capturePhoto(outPath) {
+async function capturePhoto(outPath, countdownMs) {
   // The real camera command. On Raspberry Pi OS (Bookworm): rpicam-jpeg
   // (older releases: libcamera-jpeg). 1080p is deliberate and sufficient: a
   // strip cell is 530x350px, so even after the centre-crop to 1.514 the frame
@@ -231,7 +321,7 @@ async function capturePhoto(outPath) {
   // started as counting_down begins, warms up through it, and fires ~500ms
   // after the phone's count hits zero. With no countdown (booth-as-shutter,
   // COUNTDOWN_MS=0) keep >=1s so auto-exposure still settles.
-  const warmupMs = Math.max(1000, COUNTDOWN_MS + 500);
+  const warmupMs = Math.max(1000, countdownMs + 500);
   await mkdir(path.dirname(outPath), { recursive: true });
   await execFileP('rpicam-jpeg', buildCameraArgs(outPath, warmupMs));
 
@@ -295,8 +385,31 @@ async function maybeDropPrintJob(row, framePath) {
 // Upload
 // --------------------------------------------------------------------------
 
-async function uploadPhoto(row, bytes) {
+// The screens' copy of the shot. Pillow is already on the Pi for the print
+// agent; draft() decodes the 1080p JPEG at reduced scale, so this is a few
+// hundred ms even counting Python's start-up. Written beside the frame as
+// NN.preview.jpg — print jobs name their frames explicitly, so it never prints.
+const PREVIEW_PX = Number(process.env.PREVIEW_PX ?? 640);
+const PREVIEW_PY = [
+  'import sys',
+  'from PIL import Image',
+  'src, dst, px = sys.argv[1], sys.argv[2], int(sys.argv[3])',
+  'im = Image.open(src)',
+  "im.draft('RGB', (px, px))",
+  "im = im.convert('RGB')",
+  'im.thumbnail((px, px))',
+  'im.save(dst, quality=80)',
+].join('\n');
+
+async function makePreview(framePath) {
+  const out = framePath.replace(/\.jpg$/, '.preview.jpg');
+  await execFileP('python3', ['-c', PREVIEW_PY, framePath, out, String(PREVIEW_PX)], { timeout: 15_000 });
+  return readFile(out);
+}
+
+async function uploadPhoto(row, bytes, variant = 'full') {
   const params = new URLSearchParams({ token: row.token });
+  if (variant === 'preview') params.set('variant', 'preview');
   // Frames of one burst can land out of order, so the strip's cell order has to
   // travel with the bytes rather than be inferred from _creationTime.
   if (row.burstId !== null) params.set('burstId', row.burstId);

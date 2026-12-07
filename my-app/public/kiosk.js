@@ -56,6 +56,7 @@
   var HOLD_MS = 1300; // the landed photo, shown big
   var FLY_MS = 450; // ...then shrinking into its strip slot
   var POLL_MS = 500;
+  var PHOTO_POLL_MS = 700; // filling strip slots as frames finish uploading
   var PRINT_POLL_MS = 2000;
   var PAY_POLL_MS = 2000;
   var PAY_LAUNCH_TIMEOUT_MS = 2500; // Square POS not in the foreground by then = not installed / blocked
@@ -102,6 +103,13 @@
     keep: $('keep'),
     reload: $('reload'),
     flash: $('flash'),
+    // Prepaid kiosk only; null on /kiosk.
+    preview: $('preview'),
+    previewOpen: $('preview-open'),
+    previewClose: $('preview-close'),
+    previewImg: $('preview-img'),
+    previewMissing: $('preview-missing'),
+    previewThemes: $('preview-themes'),
   };
 
   // --- booth adapters ---------------------------------------------------------
@@ -185,12 +193,16 @@
         at(1500, function () {
           capture = { requestId: id, status: 'capturing', error: null };
         });
+        // "uploading" is the Pi's "got it": the kiosk moves on, and the frame
+        // (preview first) shows up a beat later, like on slow venue Wi-Fi.
         at(2100, function () {
           capture = { requestId: id, status: 'uploading', error: null };
         });
-        at(2700, function () {
-          photos[burst.seq] = fakePhoto(burst.seq + 1);
-          capture = { requestId: id, status: 'complete', error: null };
+        at(3300, function () {
+          photos[burst.seq] = { burstId: burst.burstId, seq: burst.seq, url: fakePhoto(burst.seq + 1) };
+        });
+        at(4500, function () {
+          if (capture && capture.requestId === id) capture = { requestId: id, status: 'complete', error: null };
         });
         // The last frame of a full strip queues a sheet; a SELPHY pass is ~41s,
         // shortened here so the handoff screen's states can be seen.
@@ -211,7 +223,10 @@
         return Promise.resolve({
           paid: Date.now() >= paidAt,
           capture: capture,
-          photos: photos.filter(Boolean),
+          photos: photos.filter(Boolean).map(function (f) {
+            return f.url;
+          }),
+          frames: photos.filter(Boolean),
           print: print,
         });
       },
@@ -258,7 +273,10 @@
   var generation = 0; // bumped per guest so a late session mint can't leak in
   var burstId = null; // one per run of SHOTS; a retried shot re-sends it
   var run = null; // { shot, requestId, startedAt, sent, status, landed }
-  var strip = []; // url per landed shot, by slot
+  var strip = []; // frame url per shot, by slot, once it has uploaded
+  var taken = []; // true per shot whose shutter fired (its url may still be on its way)
+  var doneTiles = []; // the handoff screen's tile per shot, filled in late if need be
+  var photoTimer = null; // syncPhotos while any taken shot is still missing its frame
   var timers = { tick: null, poll: null, stage: null, hold: null, print: null, pay: null, launch: null };
   var START_SUB = el.startSub.textContent; // "4 SHOTS · 3-2-1 EACH TIME"
   var price = null; // { cents, currency } while payments are on, else null
@@ -307,6 +325,9 @@
     run = null;
     burstId = null;
     strip = [];
+    taken = [];
+    doneTiles = [];
+    stopPhotoSync();
     price = null;
     paid = false;
     awaitingPay = false;
@@ -314,6 +335,7 @@
     buildStrip();
     el.printState.hidden = true;
     hidePayNote();
+    closePreview();
     selectTheme((resume && RESUME_THEME) || cfg.theme || 'thunderfest');
     el.start.disabled = true;
     el.startTitle.textContent = 'Warming up…';
@@ -611,9 +633,11 @@
         }
         if (capture.status === 'failed') {
           fail(capture.error || "That one didn't take.");
-        } else if (capture.status === 'complete') {
-          var photos = state.photos || [];
-          landed(photos[photos.length - 1] || '');
+        } else if (capture.status === 'uploading' || capture.status === 'complete') {
+          // The shutter fired and the frame is on the Pi: "Got it!" now. The
+          // upload runs on in the background and syncPhotos fills it in.
+          applyFrames(state);
+          landed(strip[run.shot - 1] || '');
         }
       },
       function (error) {
@@ -640,16 +664,17 @@
     run.landed = true;
     clearTimers();
     var shot = run.shot;
-    strip[shot - 1] = url;
+    taken[shot - 1] = true;
+    startPhotoSync();
 
     flash();
-    el.bigImg.src = url;
+    setBigImage(url);
     el.gotit.hidden = false;
     showStage('big');
     renderPips(shot, true);
 
     timers.hold = setTimeout(function () {
-      flyToSlot(shot, url, function () {
+      flyToSlot(shot, function () {
         if (shot < SHOTS) fire(shot + 1);
         else finish();
       });
@@ -658,7 +683,7 @@
 
   // FLIP: measure where the big frame is and where its slot is, then transition
   // the frame's transform between them. Uniform scale, since both are 16:9.
-  function flyToSlot(shot, url, done) {
+  function flyToSlot(shot, done) {
     var slot = el.strip.children[shot - 1];
     var frame = el.bigFrame;
     var from = frame.getBoundingClientRect();
@@ -680,7 +705,7 @@
       ')';
 
     setTimeout(function () {
-      fillSlot(slot, url);
+      fillSlot(slot, strip[shot - 1] || '');
       frame.style.transition = '';
       frame.style.transform = '';
       showStage('none');
@@ -692,20 +717,19 @@
     run = null;
     clearTimers();
     el.donePhotos.innerHTML = '';
-    strip.forEach(function (url) {
-      if (!url) return;
+    doneTiles = [];
+    for (var i = 0; i < SHOTS; i++) {
+      if (!taken[i]) continue;
       var tile = document.createElement('div');
       tile.className = 'tile';
-      var img = document.createElement('img');
-      img.src = url;
-      img.alt = '';
-      tile.appendChild(img);
+      setTileImage(tile, strip[i] || '');
+      doneTiles[i] = tile;
       el.donePhotos.appendChild(tile);
-    });
+    }
     setScreen('done');
     // Every frame of a full strip is on the Pi's disk, so the sheet is already
     // queued locally; from here we only mirror what the print agent reports.
-    if (strip.filter(Boolean).length === SHOTS && SHOTS === 4) {
+    if (taken.filter(Boolean).length === SHOTS && SHOTS === 4) {
       renderPrintState({ status: 'queued' });
       pollPrint();
       timers.print = setInterval(pollPrint, PRINT_POLL_MS);
@@ -752,7 +776,7 @@
     if (run) run.landed = true; // stop reacting to this shot
     clearTimers();
     el.failMsg.textContent = message + ' (Shot ' + failedShot + ' of ' + SHOTS + '.)';
-    el.keep.hidden = strip.filter(Boolean).length === 0;
+    el.keep.hidden = taken.filter(Boolean).length === 0;
     setScreen('fail');
   }
 
@@ -768,13 +792,79 @@
     }
   }
 
+  // A taken shot's slot: the photo, or a "developing" placeholder until its
+  // frame finishes uploading.
   function fillSlot(slot, url) {
     slot.textContent = '';
+    if (!url) {
+      slot.className = 'slot is-filled is-developing';
+      return;
+    }
     slot.className = 'slot is-filled';
     var img = document.createElement('img');
     img.src = url;
     img.alt = '';
     slot.appendChild(img);
+  }
+
+  function setTileImage(tile, url) {
+    tile.innerHTML = '';
+    tile.className = url ? 'tile' : 'tile is-developing';
+    var img = document.createElement('img');
+    if (url) img.src = url;
+    img.alt = '';
+    tile.appendChild(img);
+  }
+
+  function setBigImage(url) {
+    if (url) {
+      el.bigImg.src = url;
+      el.bigFrame.classList.remove('is-developing');
+    } else {
+      el.bigImg.removeAttribute('src');
+      el.bigFrame.classList.add('is-developing');
+    }
+  }
+
+  // --- frames arriving after "Got it!" ------------------------------------------
+  // The Pi reports "uploading" the moment the shutter fires and uploads in the
+  // background, so a shot's frame turns up a second or more after the kiosk
+  // has moved on. This keeps polling until every taken shot has one, and drops
+  // each into its slot, the big frame (if it's still showing) and the handoff
+  // tiles.
+  function startPhotoSync() {
+    if (photoTimer === null) photoTimer = setInterval(syncPhotos, PHOTO_POLL_MS);
+  }
+  function stopPhotoSync() {
+    clearInterval(photoTimer);
+    photoTimer = null;
+  }
+  function syncPhotos() {
+    if (!session) return stopPhotoSync();
+    var mine = generation;
+    booth.getState(session.token).then(
+      function (state) {
+        if (mine === generation) applyFrames(state);
+      },
+      function () {},
+    );
+  }
+  function applyFrames(state) {
+    var frames = state.frames || [];
+    for (var i = 0; i < frames.length; i++) {
+      var f = frames[i];
+      if (f.burstId !== burstId || typeof f.seq !== 'number' || f.seq < 0 || f.seq >= SHOTS || !f.url) continue;
+      if (strip[f.seq] === f.url) continue;
+      strip[f.seq] = f.url;
+      if (!taken[f.seq]) continue;
+      var slot = el.strip.children[f.seq];
+      if (slot && slot.className.indexOf('is-filled') !== -1) fillSlot(slot, f.url);
+      if (doneTiles[f.seq]) setTileImage(doneTiles[f.seq], f.url);
+      if (run && run.landed && run.shot - 1 === f.seq && !el.big.hidden) setBigImage(f.url);
+    }
+    var missing = false;
+    for (var j = 0; j < SHOTS; j++) if (taken[j] && !strip[j]) missing = true;
+    if (!missing && !run) stopPhotoSync();
   }
 
   function renderPips(shot, currentDone) {
@@ -827,19 +917,46 @@
   });
 
   // Frame picker. Event delegation, so the chips can be server-rendered.
-  el.themes.addEventListener('click', function (event) {
+  function onThemeClick(event) {
     var chip = event.target.closest ? event.target.closest('.theme') : null;
     if (!chip || run) return;
     selectTheme(chip.getAttribute('data-theme'));
-  });
+  }
+  el.themes.addEventListener('click', onThemeClick);
+  // Both chip rows (the picker and the preview overlay) stay in step.
   function selectTheme(key) {
     theme = key;
-    var chips = el.themes.querySelectorAll('.theme');
+    var chips = document.querySelectorAll('.theme');
     for (var i = 0; i < chips.length; i++) {
       var on = chips[i].getAttribute('data-theme') === key;
       chips[i].classList.toggle('is-selected', on);
       chips[i].setAttribute('aria-checked', on ? 'true' : 'false');
     }
+    if (el.preview && !el.preview.hidden) showPreview();
+  }
+
+  // Frame preview overlay (prepaid kiosk). The images are rendered by the
+  // print code (photobooth_print.py --previews), so they match the paper.
+  function showPreview() {
+    el.previewMissing.hidden = true;
+    el.previewImg.hidden = false;
+    el.previewImg.src = '/frames/previews/' + encodeURIComponent(theme) + '.jpg';
+  }
+  function closePreview() {
+    if (el.preview) el.preview.hidden = true;
+  }
+  if (el.preview) {
+    el.previewImg.addEventListener('error', function () {
+      el.previewImg.hidden = true;
+      el.previewMissing.hidden = false;
+    });
+    el.previewOpen.addEventListener('click', function () {
+      if (run) return;
+      el.preview.hidden = false;
+      showPreview();
+    });
+    el.previewClose.addEventListener('click', closePreview);
+    el.previewThemes.addEventListener('click', onThemeClick);
   }
   el.retry.addEventListener('click', function () {
     fire(failedShot);

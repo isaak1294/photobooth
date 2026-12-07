@@ -29,7 +29,14 @@ export async function POST(request: Request) {
   if (convex === null) return json({ error: 'NEXT_PUBLIC_CONVEX_URL is not set' }, 500);
 
   try {
-    const requestId = await convex.mutation(api.captures.requestCapture, { token: body.token, ...burst, ...theme });
+    // countdownMs 0: the kiosk's own 3-2-1 already ran (it sends the request
+    // SHUTTER_LEAD_MS before zero), so the Pi shoots as soon as it's warm.
+    const requestId = await convex.mutation(api.captures.requestCapture, {
+      token: body.token,
+      ...burst,
+      ...theme,
+      countdownMs: 0,
+    });
     return json({ requestId });
   } catch (error) {
     console.error('[kiosk] capture request failed:', error);

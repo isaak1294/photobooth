@@ -18,6 +18,10 @@ type CapturePanelProps = {
   /** Set during a multi-shot run, e.g. { index: 2, total: 3 }. */
   burst: { index: number; total: number } | null;
   disabled: boolean;
+  /** Another guest's run holds the camera; the button waits. */
+  boothBusy: boolean;
+  /** The booth just freed up after we were waiting for it. */
+  yourTurn: boolean;
   onCapture: () => void;
 };
 
@@ -27,7 +31,16 @@ type CapturePanelProps = {
 export const STRIP_SHOTS = 4;
 const SHOT_CHOICES = [1, 2, 3, STRIP_SHOTS];
 
-export function CapturePanel({ phase, shots, onShotsChange, burst, disabled, onCapture }: CapturePanelProps) {
+export function CapturePanel({
+  phase,
+  shots,
+  onShotsChange,
+  burst,
+  disabled,
+  boothBusy,
+  yourTurn,
+  onCapture,
+}: CapturePanelProps) {
   const busy = phase.kind !== 'idle' && phase.kind !== 'failed';
 
   return (
@@ -55,6 +68,17 @@ export function CapturePanel({ phase, shots, onShotsChange, burst, disabled, onC
 
       {busy ? (
         <StatusSlot phase={phase} />
+      ) : boothBusy ? (
+        <div
+          className="flex min-h-14 w-full flex-col items-center justify-center border-4 border-dashed border-pop-ink bg-pop-paper px-4 py-2 text-center"
+          role="status"
+          aria-live="polite"
+        >
+          <Pulse>Booth in use · you&apos;re next</Pulse>
+          <span className="mt-1 text-xs font-bold opacity-70">
+            Someone&apos;s mid-shoot. Your button wakes up when they&apos;re done.
+          </span>
+        </div>
       ) : (
         <button
           type="button"
@@ -66,7 +90,16 @@ export function CapturePanel({ phase, shots, onShotsChange, burst, disabled, onC
         </button>
       )}
 
-      {shots === STRIP_SHOTS && !busy && (
+      {yourTurn && !busy && (
+        <p
+          className="mt-3 -rotate-1 border-2 border-pop-ink bg-pop-lime px-3 py-2 text-center font-display text-base uppercase motion-safe:animate-[pop-stamp_0.3s_ease-out]"
+          role="status"
+        >
+          Booth&apos;s free — your turn!
+        </p>
+      )}
+
+      {shots === STRIP_SHOTS && !busy && !boothBusy && (
         <p className="mt-2 text-center text-xs font-bold uppercase opacity-70">Prints a strip — two copies, one cut</p>
       )}
 

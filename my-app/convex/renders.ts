@@ -1,4 +1,4 @@
-import { v } from 'convex/values';
+import { ConvexError, v } from 'convex/values';
 import {
   mutation,
   internalAction,
@@ -32,6 +32,10 @@ export const requestRender = mutation({
     const photo = await ctx.db.get('photos', args.photoId);
     if (photo === null || photo.sessionId !== session._id) {
       throw new Error('Photo does not belong to this session');
+    }
+    // Only the preview has arrived; styling that would waste a render on 640px.
+    if (photo.fullPending === true) {
+      throw new ConvexError('That photo is still uploading — try again in a few seconds.');
     }
 
     const renderId = await ctx.db.insert('renders', {

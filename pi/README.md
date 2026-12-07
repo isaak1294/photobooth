@@ -119,22 +119,44 @@ sudo chmod 600 /etc/booth.env
 
 The strip's colours, caption and ornaments are a **theme**: `thunderfest`
 (UVic navy and gold, bolts around the wordmark), `vikes` (gold field, navy),
-`popflash` (the booth's yellow, pink stars), `midnight` (black, white keylines)
-or `classic` (plain white). Guests pick one on the kiosk before pressing start
+`popflash` (the booth's yellow, pink stars), `midnight` (black, white keylines),
+`inspire` (INSPIRE UVic: slate, teal keylines, their tree logo) or `classic`
+(plain white). Guests pick one on the kiosk before pressing start
 — it rides on every capture request and into the print job, so each sheet
 prints in the frame that guest chose. `BOOTH_THEME` is the **fallback** for
 bursts that carry no theme (phone-started runs, or a key the Pi doesn't know
 yet), and the kiosk's preselected chip. Presets are `THEMES` in
 `photobooth_print.py`; the year and caption text live there too. To add one,
-add it there first, then to the picker list in `my-app/app/kiosk/route.ts`.
-Preview one without a printer:
+add it there first, then to the picker list in `my-app/app/kiosk/route.ts`,
+then regenerate the prepaid kiosk's frame previews with
+`python3 photobooth_print.py --previews my-app/public/frames/previews`. A theme
+with a logo (`footer_logo`) needs the file in `my-app/public/frames/` and in
+the `PROGRAMS` list of `deploy-to-pi.sh`; without it the strip prints the text
+title instead. Preview one without a printer:
 
 ```bash
 python3 photobooth_print.py --theme thunderfest --out /tmp/preview.pdf   # also writes /tmp/preview.png
 ```
 
-`COUNTDOWN_MS=0` because the *frontend* owns the countdown. Leave it unset and
-the Pi waits another 3s after the on-screen count finishes.
+**Countdown.** Each capture request says how long the Pi should wait before
+firing (`countdownMs`): the kiosk asks for 0, because it runs its own 3-2-1
+before sending the request; the phone / booth-screen flow asks for 3000, because
+the booth screen counts down after the Pi claims the request. So one Pi serves
+both surfaces with no reconfiguring, and `COUNTDOWN_MS` is only the fallback for
+requests from an older frontend.
+
+**Speed.** The Pi reports "got it" (`uploading`) the moment the frame is on its
+disk, and every screen moves straight on to the next shot; the upload runs in
+the background. It sends a ~640px preview first (`PREVIEW_PX`, needs
+`python3-pil`, already installed for printing; `0` disables it), so the shot
+appears on screens within a second, then the full frame, with retries. Each
+request logs one timing line, which is the first thing to read when something
+feels slow:
+
+```
+journalctl -u booth-capture -f | grep ⏱
+⏱ js7… queue 43ms · claim 33ms · countdown 3043ms · camera+disk 477ms · print-spool 0ms · got-it 30ms · preview-make 77ms · preview-up 6KB 498ms · full-up 812KB 2380ms → complete (total 6.6s, got-it at 3.6s)
+```
 
 The listener **expires** any pending request older than 45s (`STALE_REQUEST_MS`)
 instead of shooting it. Requests pile up whenever the Pi is down — a reboot, a
