@@ -1,3 +1,5 @@
+import { STRIP_THEMES } from '@/lib/stripThemes';
+
 // GET /kiosk — the iPad kiosk, served as a hand-written HTML document.
 //
 // This is a route handler rather than a page on purpose. The kiosk runs on an
@@ -22,24 +24,8 @@
 const DEFAULT_SHOTS = 4;
 const MAX_SHOTS = 8;
 
-// Strip themes the guest can pick before pressing start. `key` must exist in
-// THEMES in photobooth_print.py — that's what the Pi's print agent looks up;
-// an unknown key there falls back to the event default, so add the Python
-// side first. The colours here only paint the chip; the strip's real look is
-// defined in Python.
-//
-// The prepaid kiosk's "Preview frames" overlay shows public/frames/previews/
-// <key>.jpg, rendered by the print code itself. After adding or changing a
-// theme, regenerate them from the repo root:
-//   python3 photobooth_print.py --previews my-app/public/frames/previews
-const THEMES = [
-  { key: 'thunderfest', label: 'Thunderfest', bg: '#003a70', fg: '#ffb81c' },
-  { key: 'vikes', label: 'Go Vikes', bg: '#ffb81c', fg: '#003a70' },
-  { key: 'popflash', label: 'Popflash', bg: '#ffde03', fg: '#000000' },
-  { key: 'midnight', label: 'Midnight', bg: '#000000', fg: '#ffffff' },
-  { key: 'inspire', label: 'Inspire', bg: '#3b536d', fg: '#7ebec5' },
-  { key: 'classic', label: 'Classic', bg: '#ffffff', fg: '#191919' },
-] as const;
+// Strip themes the guest can pick before pressing start (lib/stripThemes.ts).
+const THEMES = STRIP_THEMES;
 const DEFAULT_THEME = 'thunderfest';
 
 export const dynamic = 'force-dynamic';

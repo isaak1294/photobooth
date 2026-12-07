@@ -14,14 +14,17 @@ export const createSession = mutation({
     // Square payment. Gated by KIOSK_PREPAID_KEY when that is set (paymentConfig.ts).
     prepaid: v.optional(v.boolean()),
     key: v.optional(v.string()),
+    // Default strip frame for the session (a key in photobooth_print.py THEMES).
+    theme: v.optional(v.string()),
   },
   returns: v.object({
     sessionId: v.id('sessions'),
     token: v.string(),
     shortCode: v.string(),
   }),
-  handler: async (ctx, { prepaid, key }) => {
+  handler: async (ctx, { prepaid, key, theme }) => {
     if (prepaid === true && !prepaidAllowed(key)) throw new ConvexError('Prepaid sessions need the kiosk key');
+    if (theme !== undefined && !/^[a-z0-9-]{1,32}$/.test(theme)) throw new ConvexError('Invalid theme');
     const token = crypto.randomUUID();
     // e.g. "PB-4821" — enough to disambiguate the handful of sessions in a demo.
     const shortCode = `PB-${Math.floor(1000 + Math.random() * 9000)}`;
@@ -29,6 +32,7 @@ export const createSession = mutation({
       token,
       shortCode,
       ...(prepaid === true ? { prepaid: true } : {}),
+      ...(theme !== undefined ? { theme } : {}),
     });
     return { sessionId, token, shortCode };
   },

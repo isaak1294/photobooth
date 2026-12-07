@@ -22,6 +22,10 @@ export default defineSchema({
     // fresh QR, so each guest gets their own session; only this phone may
     // shoot, though anyone with the link can still view the photos.
     claimedBy: v.optional(v.string()),
+    // The strip frame for every capture in this session that doesn't name one
+    // (phone-started shots have no picker). Set by /free-booth; absent means
+    // the Pi's BOOTH_THEME.
+    theme: v.optional(v.string()),
     claimedAt: v.optional(v.number()),
   }).index('by_token', ['token']),
 

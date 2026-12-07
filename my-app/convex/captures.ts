@@ -78,7 +78,8 @@ export const requestCapture = mutation({
       ...(burstId !== undefined ? { burstId } : {}),
       ...(seq !== undefined ? { seq } : {}),
       ...(framesTotal !== undefined ? { framesTotal } : {}),
-      ...(theme !== undefined ? { theme } : {}),
+      // The request's own pick (the kiosk picker), else the session's default.
+      ...(theme !== undefined ? { theme } : session.theme !== undefined ? { theme: session.theme } : {}),
       ...(countdownMs !== undefined ? { countdownMs } : {}),
     });
   },
