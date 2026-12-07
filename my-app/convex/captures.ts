@@ -3,6 +3,7 @@ import { mutation, query } from './_generated/server';
 import type { Doc } from './_generated/dataModel';
 import { captureStatus, ACTIVE_CAPTURE_STATUSES } from './captureStatus';
 import { BOOTH_BUSY_MESSAGE, holdsBooth } from './boothLock';
+import { shootRefusal } from './shootLimit';
 import { isSessionPaid, paymentConfig } from './paymentConfig';
 
 // PHONE/KIOSK -> writes the shutter signal. Called by the Take Picture button.
@@ -61,6 +62,9 @@ export const requestCapture = mutation({
     if (existing.some((r) => ACTIVE_CAPTURE_STATUSES.includes(r.status))) {
       throw new ConvexError('A capture is already in progress for this session');
     }
+    // One shoot per session (shootLimit.ts).
+    const refusal = shootRefusal(existing, { burstId, seq, framesTotal, status: 'pending' });
+    if (refusal !== null) throw new ConvexError(refusal);
 
     // One camera: refuse while ANOTHER session's run holds the booth, including
     // the gaps between the shots of its strip (boothLock.ts). Reading the newest

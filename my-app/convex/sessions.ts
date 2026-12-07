@@ -2,6 +2,7 @@ import { ConvexError, v } from 'convex/values';
 import { mutation, query, internalMutation } from './_generated/server';
 import { captureStatus } from './captureStatus';
 import { printStatus } from './printStatus';
+import { shootUsed } from './shootLimit';
 import { isSessionPaid, paymentConfig, prepaidAllowed } from './paymentConfig';
 
 // Create a new booth run. The `token` is a random string carried in the QR link
@@ -88,6 +89,9 @@ export const getSession = query({
       // Square: whether this session may shoot. Always true while payments are
       // off (no SQUARE_PRICE_CENTS), so surfaces need no special case for that.
       paid: v.boolean(),
+      // This session's one shoot is used up (shootLimit.ts): the phone swaps
+      // its shutter for "scan the booth screen for a new session".
+      shootUsed: v.boolean(),
       // The latest capture request for this session, so the phone can watch the
       // Pi's real progress (counting down → capturing → uploading → complete).
       capture: v.union(
@@ -150,12 +154,14 @@ export const getSession = query({
       .unique();
     if (session === null) return null;
 
-    // Latest capture request (most recently created) for this session.
-    const latestCapture = await ctx.db
+    // All of this session's capture requests: the newest drives the live
+    // capture status, all of them decide whether its one shoot is used.
+    const captureDocs = await ctx.db
       .query('captureRequests')
       .withIndex('by_session', (q) => q.eq('sessionId', session._id))
       .order('desc')
-      .first();
+      .collect();
+    const latestCapture = captureDocs[0] ?? null;
     const capture = latestCapture
       ? {
           requestId: latestCapture._id,
@@ -225,7 +231,16 @@ export const getSession = query({
 
     const paid = paymentConfig().priceCents === 0 || (await isSessionPaid(ctx.db, session));
 
-    return { sessionId: session._id, shortCode: session.shortCode, paid, capture, photos, renders, print };
+    return {
+      sessionId: session._id,
+      shortCode: session.shortCode,
+      paid,
+      shootUsed: shootUsed(captureDocs),
+      capture,
+      photos,
+      renders,
+      print,
+    };
   },
 });
 

@@ -523,6 +523,8 @@ function LivePhone() {
       <div className="flex flex-col gap-5">
         {owner === false ? (
           <ViewOnlyNotice />
+        ) : session.shootUsed && !captureBusy ? (
+          <ShootDoneNotice />
         ) : (
           <CapturePanel
             phase={phase}
@@ -606,6 +608,22 @@ function ViewOnlyNotice() {
       </p>
       <p className="mt-3 border-2 border-pop-ink bg-pop-yellow px-3 py-2 text-center text-sm font-bold uppercase">
         Want your own? Scan the QR on the booth screen.
+      </p>
+    </section>
+  );
+}
+
+// This session's one shoot is used (convex/shootLimit.ts). The photos, AI styles
+// and print status all stay below; only the shutter goes.
+function ShootDoneNotice() {
+  return (
+    <section className="pop-frame bg-pop-paper p-4" aria-label="Booth camera">
+      <p className="-rotate-1 inline-block border-2 border-pop-ink bg-pop-lime px-3 py-1 font-display text-base uppercase">
+        That&apos;s your shoot!
+      </p>
+      <p className="mt-3 text-sm font-bold">Your photos are below. Try an AI style on any of them.</p>
+      <p className="mt-3 border-2 border-pop-ink bg-pop-yellow px-3 py-2 text-center text-sm font-bold uppercase">
+        Want another round? Scan the booth screen for a fresh session.
       </p>
     </section>
   );

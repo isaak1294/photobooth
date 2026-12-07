@@ -19,6 +19,7 @@ import type * as printJobs from "../printJobs.js";
 import type * as printStatus from "../printStatus.js";
 import type * as renders from "../renders.js";
 import type * as sessions from "../sessions.js";
+import type * as shootLimit from "../shootLimit.js";
 import type * as styles from "../styles.js";
 import type * as themes from "../themes.js";
 
@@ -40,6 +41,7 @@ declare const fullApi: ApiFromModules<{
   printStatus: typeof printStatus;
   renders: typeof renders;
   sessions: typeof sessions;
+  shootLimit: typeof shootLimit;
   styles: typeof styles;
   themes: typeof themes;
 }>;
